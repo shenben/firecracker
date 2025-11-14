@@ -28,6 +28,7 @@ use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigUpdate, VmConfigError};
 use crate::vmm_config::metrics::{MetricsConfig, MetricsConfigError};
 use crate::vmm_config::mmds::{MmdsConfig, MmdsConfigError};
+use crate::vmm_config::memory::PinPagesConfig;
 use crate::vmm_config::net::{
     NetworkInterfaceConfig, NetworkInterfaceError, NetworkInterfaceUpdateConfig,
 };
@@ -79,6 +80,13 @@ pub enum VmmAction {
     /// called before the microVM has booted. If this action is successful, the loaded microVM will
     /// be in `Paused` state. Should change this state to `Resumed` for the microVM to run.
     LoadSnapshot(LoadSnapshotParams),
+    /// Pin memory pages by pre-faulting and locking them in memory. This action can only be called
+    /// after snapshot restoration and before the microVM is resumed. Pages are specified as guest
+    /// physical addresses.
+    PinPages(PinPagesConfig),
+    /// Get the working set (accessed memory pages) from the running VM.
+    /// This requires dirty page tracking to be enabled.
+    GetWorkingSet,
     /// Partial update of the MMDS contents.
     PatchMMDS(Value),
     /// Pause the guest, by pausing the microVM VCPUs.
@@ -145,6 +153,8 @@ pub enum VmmActionError {
     Logger(#[from] crate::logger::LoggerUpdateError),
     /// Machine config error: {0}
     MachineConfig(#[from] VmConfigError),
+    /// Memory error: {0}
+    Memory(#[from] crate::vstate::memory::MemoryError),
     /// Metrics error: {0}
     Metrics(#[from] MetricsConfigError),
     #[from(ignore)]
@@ -184,6 +194,8 @@ pub enum VmmData {
     FullVmConfig(VmmConfig),
     /// The microVM configuration represented by `VmConfig`.
     MachineConfiguration(MachineConfig),
+    /// The working set of memory pages.
+    WorkingSet(PinPagesConfig),
     /// Mmds contents.
     MmdsValue(serde_json::Value),
     /// The microVM instance information.
@@ -438,7 +450,9 @@ impl<'a> PrebootApiController<'a> {
             // Operations not allowed pre-boot.
             CreateSnapshot(_)
             | FlushMetrics
+            | GetWorkingSet
             | Pause
+            | PinPages(_)
             | Resume
             | GetBalloonStats
             | UpdateBalloon(_)
@@ -651,8 +665,10 @@ impl RuntimeApiController {
             GetVmmVersion => Ok(VmmData::VmmVersion(
                 self.vmm.lock().expect("Poisoned lock").version(),
             )),
+            GetWorkingSet => self.get_working_set(),
             PatchMMDS(value) => self.patch_mmds(value),
             Pause => self.pause(),
+            PinPages(config) => self.pin_pages(&config),
             PutMMDS(value) => self.put_mmds(value),
             Resume => self.resume(),
             #[cfg(target_arch = "x86_64")]
@@ -720,6 +736,50 @@ impl RuntimeApiController {
         info!("'resume vm' VMM action took {} us.", elapsed_time_us);
 
         Ok(VmmData::Empty)
+    }
+
+    /// Pins memory pages by pre-faulting and locking them in memory.
+    /// This should be called after snapshot restoration but before resuming the VM.
+    fn pin_pages(&mut self, config: &PinPagesConfig) -> Result<VmmData, VmmActionError> {
+        use crate::vstate::memory::GuestMemoryExtension;
+
+        let page_ranges: Vec<(crate::vstate::memory::GuestAddress, usize)> = 
+            config.page_ranges
+                .iter()
+                .map(|range| (crate::vstate::memory::GuestAddress(range.guest_address), range.size))
+                .collect();
+        
+        self.vmm
+            .lock()
+            .expect("Poisoned lock")
+            .guest_memory()
+            .pin_pages(&page_ranges)
+            .map_err(VmmActionError::Memory)?;
+
+        Ok(VmmData::Empty)
+    }
+
+    /// Gets the working set (accessed memory pages) from the running VM.
+    fn get_working_set(&mut self) -> Result<VmmData, VmmActionError> {
+        use crate::vmm_config::memory::MemoryPageRange;
+
+        let page_ranges = self
+            .vmm
+            .lock()
+            .expect("Poisoned lock")
+            .get_working_set()
+            .map_err(|e| VmmActionError::InternalVmm(e))?;
+
+        let config = PinPagesConfig {
+            page_ranges: page_ranges
+                .into_iter()
+                .map(|(addr, size)| MemoryPageRange {
+                    guest_address: addr.0,
+                    size,
+                })
+                .collect(),
+        };
+        Ok(VmmData::WorkingSet(config))
     }
 
     /// Write the metrics on user demand (flush). We use the word `flush` here to highlight the fact

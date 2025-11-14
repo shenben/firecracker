@@ -28,6 +28,8 @@ pub mod machine_config;
 pub mod metrics;
 /// Wrapper for configuring the MMDS.
 pub mod mmds;
+/// Wrapper for memory management operations.
+pub mod memory;
 /// Wrapper for configuring the network devices attached to the microVM.
 pub mod net;
 /// Wrapper for configuring microVM snapshots and the microVM state.

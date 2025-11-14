@@ -110,6 +110,20 @@ where
 
     /// Store the dirty bitmap in internal store
     fn store_dirty_bitmap(&self, dirty_bitmap: &DirtyBitmap, page_size: usize);
+
+    /// Pre-fault and pin pages in the specified guest address ranges.
+    /// This function touches each page to trigger page faults (pre-faulting)
+    /// and then locks the pages in memory using mlock to prevent swapping.
+    /// Pages are specified as guest physical addresses.
+    fn pin_pages(&self, page_ranges: &[(GuestAddress, usize)]) -> Result<(), MemoryError>;
+
+    /// Gets the working set (accessed pages) from the dirty bitmap.
+    /// Converts the dirty bitmap to a list of guest address ranges.
+    /// This represents pages that have been accessed (written to) since the last reset.
+    fn get_working_set_from_bitmap(
+        &self,
+        dirty_bitmap: &DirtyBitmap,
+    ) -> Result<Vec<(GuestAddress, usize)>, MemoryError>;
 }
 
 /// State of a guest memory region saved to file/buffer.
@@ -384,6 +398,197 @@ impl GuestMemoryExtension for GuestMemoryMmap {
                 }
             }
         });
+    }
+
+    /// Pre-fault and pin pages in the specified guest address ranges.
+    /// For file-backed memory (MAP_PRIVATE), this triggers copy-on-write by writing
+    /// to pages, ensuring they are resident in the process's address space before locking.
+    fn pin_pages(&self, page_ranges: &[(GuestAddress, usize)]) -> Result<(), MemoryError> {
+        use std::ptr;
+
+        let page_size = get_page_size().map_err(MemoryError::PageSize)?;
+
+        let align_down = |addr: u64| addr & !((page_size as u64) - 1);
+        let align_up = |len: usize| (len + page_size - 1) & !(page_size - 1);
+
+        for &(guest_addr, len) in page_ranges {
+            if len == 0 {
+                continue;
+            }
+
+            let aligned_guest = GuestAddress(align_down(guest_addr.0));
+            let offset = (guest_addr.0 - aligned_guest.0) as usize;
+            let aligned_len = align_up(len + offset);
+
+            let host_addr = self
+                .get_host_address(aligned_guest)
+                .map_err(MemoryError::WriteMemory)?;
+            let base_ptr = host_addr as *mut u8;
+
+            // Hint to kernel that we want these pages loaded (for file-backed memory).
+            // SAFETY: base_ptr references a valid mapping and aligned_len is page aligned.
+            let madvise_result = unsafe {
+                libc::madvise(base_ptr as *mut libc::c_void, aligned_len, libc::MADV_WILLNEED)
+            };
+            if madvise_result != 0 {
+                let errno_value = errno::Error::last();
+                // Log but don't fail - madvise is just a hint
+                log::warn!(
+                    "madvise(MADV_WILLNEED) failed for range {:?}: {}",
+                    (aligned_guest, aligned_len),
+                    errno_value
+                );
+            }
+
+            // Pre-fault pages by writing to trigger copy-on-write for file-backed MAP_PRIVATE memory.
+            // For MAP_PRIVATE, pages are read-only from the file until written to, which triggers CoW.
+            // We write to the first byte and a middle byte of each page to ensure full CoW.
+            // Writing to multiple locations ensures the kernel fully CoW's the page.
+            let mut current = 0usize;
+            let mut pages_faulted = 0usize;
+            
+            while current < aligned_len {
+                // SAFETY: base_ptr comes from get_host_address for the aligned range,
+                // and aligned_len never exceeds the mapped region size. The memory is
+                // mapped with PROT_READ | PROT_WRITE, so writing is safe.
+                unsafe {
+                    let page_start = base_ptr.add(current);
+                    // Write to first byte to trigger CoW
+                    let first_byte = ptr::read_volatile(page_start);
+                    ptr::write_volatile(page_start, first_byte ^ 1u8);
+                    ptr::write_volatile(page_start, first_byte);
+                    
+                    // Also write to middle of page to ensure full page CoW
+                    if page_size > 1 {
+                        let mid_offset = page_size / 2;
+                        let mid_ptr = page_start.add(mid_offset);
+                        let mid_byte = ptr::read_volatile(mid_ptr);
+                        ptr::write_volatile(mid_ptr, mid_byte ^ 1u8);
+                        ptr::write_volatile(mid_ptr, mid_byte);
+                    }
+                    
+                    pages_faulted += 1;
+                }
+                current += page_size;
+            }
+            
+            log::info!(
+                "Pre-faulted {} pages ({} bytes) at guest address {:?}",
+                pages_faulted,
+                aligned_len,
+                aligned_guest
+            );
+            
+            // Force memory synchronization to ensure all writes complete and CoW is committed
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+
+            // Lock the pages in memory using mlock to prevent swapping.
+            // Note: mlock requires CAP_IPC_LOCK capability or appropriate ulimit settings.
+            // For file-backed MAP_PRIVATE memory, pages must be CoW'd (written to) before locking.
+            // SAFETY: base_ptr references a valid mapping and aligned_len is page aligned.
+            let mlock_result = unsafe {
+                libc::mlock(base_ptr as *const libc::c_void, aligned_len)
+            };
+
+            if mlock_result != 0 {
+                let errno_value = errno::Error::last();
+                let errno = errno_value.errno();
+                log::error!(
+                    "mlock failed for range {:?} ({} bytes, {} pages): {} (errno: {})",
+                    aligned_guest,
+                    aligned_len,
+                    pages_faulted,
+                    errno_value,
+                    errno
+                );
+                // EPERM = permission denied (need CAP_IPC_LOCK)
+                // ENOMEM = not enough locked memory (check ulimit -l)
+                if errno == libc::EPERM {
+                    log::error!(
+                        "mlock failed with EPERM: Process needs CAP_IPC_LOCK capability. \
+                         Try running with sudo or check capabilities."
+                    );
+                } else if errno == libc::ENOMEM {
+                    log::error!(
+                        "mlock failed with ENOMEM: Locked memory limit exceeded. \
+                         Check 'ulimit -l' and increase if necessary (try 'ulimit -l unlimited')."
+                    );
+                }
+                return Err(MemoryError::FileError(std::io::Error::from_raw_os_error(errno)));
+            } else {
+                log::info!(
+                    "Successfully locked {} pages ({} bytes) at guest address {:?}",
+                    pages_faulted,
+                    aligned_len,
+                    aligned_guest
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Gets the working set (accessed pages) from the dirty bitmap.
+    fn get_working_set_from_bitmap(
+        &self,
+        dirty_bitmap: &DirtyBitmap,
+    ) -> Result<Vec<(GuestAddress, usize)>, MemoryError> {
+        let page_size = get_page_size().map_err(MemoryError::PageSize)?;
+        let mut page_ranges = Vec::new();
+
+        self.iter().enumerate().for_each(|(slot, region)| {
+            let kvm_bitmap = match dirty_bitmap.get(&slot) {
+                Some(bitmap) => bitmap,
+                None => return,
+            };
+
+            let region_start = region.start_addr();
+            let mut current_range_start: Option<GuestAddress> = None;
+            let mut current_range_size = 0;
+
+            for (i, v) in kvm_bitmap.iter().enumerate() {
+                for j in 0..64 {
+                    let is_dirty = ((v >> j) & 1u64) != 0u64;
+                    let page_offset = ((i * 64) + j) * page_size;
+
+                    if is_dirty {
+                        let guest_addr = region_start
+                            .checked_add(page_offset as u64)
+                            .unwrap_or(region_start);
+
+                        match current_range_start {
+                            Some(start) => {
+                                // Check if this page is consecutive to the current range
+                                let expected_addr = start
+                                    .checked_add(current_range_size as u64)
+                                    .unwrap_or(start);
+                                if guest_addr == expected_addr {
+                                    // Extend the current range
+                                    current_range_size += page_size;
+                                } else {
+                                    // Save the current range and start a new one
+                                    page_ranges.push((start, current_range_size));
+                                    current_range_start = Some(guest_addr);
+                                    current_range_size = page_size;
+                                }
+                            }
+                            None => {
+                                // Start a new range
+                                current_range_start = Some(guest_addr);
+                                current_range_size = page_size;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Save the last range if any
+            if let Some(start) = current_range_start {
+                page_ranges.push((start, current_range_size));
+            }
+        });
+
+        Ok(page_ranges)
     }
 }
 

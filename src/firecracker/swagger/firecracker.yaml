@@ -618,6 +618,35 @@ paths:
           schema:
             $ref: "#/definitions/Error"
 
+  /memory/pin-pages:
+    put:
+      summary: Pins memory pages by pre-faulting and locking them. Post-boot only.
+      description:
+        Pre-faults and pins memory pages in the specified guest address ranges.
+        This should be called after snapshot restoration but before resuming the VM.
+        Pages are specified as guest physical addresses. This operation triggers
+        page faults to load pages from the snapshot file and then locks them in
+        memory using mlock to prevent swapping.
+      operationId: pinMemoryPages
+      parameters:
+        - name: body
+          in: body
+          description: Configuration for pinning memory pages.
+          required: true
+          schema:
+            $ref: "#/definitions/PinPagesConfig"
+      responses:
+        204:
+          description: Memory pages pinned successfully
+        400:
+          description: Cannot pin pages due to bad input
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+
   /version:
     get:
       summary: Gets the Firecracker version.
@@ -1234,6 +1263,39 @@ definitions:
         type: boolean
         description:
           When set to true, the vm is also resumed if the snapshot load is successful.
+
+  PinPagesConfig:
+    type: object
+    description:
+      Configuration for pinning memory pages. Pages are specified as guest
+      physical addresses and will be pre-faulted and locked in memory.
+    required:
+      - page_ranges
+    properties:
+      page_ranges:
+        type: array
+        description: List of memory page ranges to pin.
+        items:
+          $ref: "#/definitions/MemoryPageRange"
+
+  MemoryPageRange:
+    type: object
+    description:
+      Represents a memory page range specified by guest physical address and size.
+    required:
+      - guest_address
+      - size
+    properties:
+      guest_address:
+        type: integer
+        format: int64
+        description: Guest physical address (in bytes) where the range starts.
+        minimum: 0
+      size:
+        type: integer
+        format: int64
+        description: Size of the range in bytes.
+        minimum: 1
 
   TokenBucket:
     type: object
